@@ -387,11 +387,30 @@ describe.each(Object.keys(BACKENDS))("%s backend", (name) => {
 					await tools.fail();
 					return "no error";
 				} catch (error) {
+					text(error);
 					return { isError: error instanceof Error, message: error.message };
 				}
 			`);
 			expect(result).toMatchObject({ ok: true, value: { isError: true, message: "tool exploded" } });
 			expect(result.calls).toMatchObject([{ name: "fail", status: "error" }]);
+			expect(result.output).toEqual([{ type: "text", text: expect.stringMatching(/^Error: tool exploded/) }]);
+		});
+
+		it("shows rejection reasons in settled results printed by text and console", async () => {
+			const sandbox = createSandbox();
+			const result = await sandbox.execute(`
+				const results = await Promise.allSettled([Promise.reject(new TypeError("bad input")), {}]);
+				text(results);
+				console.log(results);
+			`);
+			const text = JSON.stringify([
+				{ status: "rejected", reason: { name: "TypeError", message: "bad input" } },
+				{ status: "fulfilled", value: {} },
+			]);
+			expect(result.output).toEqual([
+				{ type: "text", text },
+				{ type: "text", text, console: true },
+			]);
 		});
 
 		it("rejects calls to unknown tools", async () => {

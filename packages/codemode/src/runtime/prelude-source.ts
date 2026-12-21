@@ -7,8 +7,8 @@
  * `exit`, `console`), and globals on top of it. Tool arguments and results cross
  * as JSON strings and are parsed on this side.
  *
- * Output helpers: `text(value)` appends a text item (non-strings are
- * JSON-stringified), `image(urlOrItem)` appends an image from a base64 `data:` URL, an
+ * Output helpers: `text(value)` appends a text item, formatting errors like `console.error`.
+ * `image(urlOrItem)` appends an image from a base64 `data:` URL, an
  * `{ image_url }` object, or an image block `{ type: "image", data, mimeType }`, and `exit()` ends the script
  * successfully. `console.*` appends text items marked as console output.
  *
@@ -189,13 +189,8 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 	}
 
 	function format(value) {
-		if (typeof value === "string") return value;
-		if (value instanceof ErrorCtor) return errorText(value);
-		// JSON.stringify turns NaN and Infinity into "null".
-		if (typeof value === "number") return String(value);
 		try {
-			const json = stringify(value);
-			return json === undefined ? String(value) : json;
+			return outputText(value);
 		} catch {
 			return String(value);
 		}
@@ -454,12 +449,14 @@ export const PRELUDE_SOURCE: string = `(function (bridge, toolsJson, globalsJson
 		bridge("output", kind, data, mimeType);
 	}
 
-	// Primitives become their string form, everything else JSON.
 	function outputText(value) {
+		if (value instanceof ErrorCtor) return errorText(value);
 		if (value === undefined || value === null || typeof value !== "object" && typeof value !== "function") {
 			return String(value);
 		}
-		const json = stringify(value);
+		const json = stringify(value, (_, item) =>
+			item instanceof ErrorCtor ? { name: String(item.name), message: messageOf(item) } : item
+		);
 		return json === undefined ? String(value) : json;
 	}
 
