@@ -92,12 +92,31 @@ interface CachedKittyImage {
 	estimatedDecodedBytes: number;
 }
 
-interface SelectionPoint {
+/** Zero-based cell in scroll-view content or, without a scroll view, on the screen. */
+export interface SelectionPoint {
 	row: number;
 	col: number;
 	scrollView?: ScrollView;
 	/** Whether this point lies between terminal cells rather than on a cell. */
 	boundary?: boolean;
+}
+
+export interface SelectionHandler {
+	/** ANSI background to reapply after style changes inside the selection. */
+	background(): string;
+	/** Called during primary-button text drags, including those outside scroll views. */
+	onDrag(): void;
+	/**
+	 * Receive non-empty selections in gesture order, before click handling. Return undefined for
+	 * native selection, or take over and return the text to auto-copy (empty to skip copying).
+	 * A promise holds subsequent input until the new selection is ready.
+	 */
+	onSelect(anchor: SelectionPoint, focus: SelectionPoint): string | Promise<string> | undefined;
+}
+
+interface SelectionSubscription {
+	handler: SelectionHandler;
+	pendingInput?: string[];
 }
 
 interface SelectionRange {
@@ -225,6 +244,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private imageProtocol: ImageProtocol = null;
 	private savedCapabilities?: TerminalCapabilities;
 	private readonly uploadedKittyImages = new Map<number, CachedKittyImage>();
+	private selectionSubscription?: SelectionSubscription;
 	private selectionAnchor?: SelectionPoint;
 	private selectionFocus?: SelectionPoint;
 	private selectionGranularity: SelectionGranularity = "character";
@@ -311,6 +331,15 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.copyOnSelect = enabled;
 	}
 
+	/** Replace the selection handler. Unsubscribing discards pending input and results from that session. */
+	setSelectionHandler(handler: SelectionHandler): () => void {
+		const subscription = { handler };
+		this.selectionSubscription = subscription;
+		return () => {
+			if (this.selectionSubscription === subscription) this.selectionSubscription = undefined;
+		};
+	}
+
 	/** Whether the fullscreen viewport has a non-empty active text selection. */
 	hasActiveSelection(): boolean {
 		return this.getActiveSelectionText() !== undefined;
@@ -325,6 +354,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	/** Drop the text selection and multi-click history, e.g. before the host replaces the transcript. */
 	resetTextSelection(): void {
+		if (this.selectionSubscription) this.selectionSubscription.pendingInput = undefined;
 		this.clearTextSelection();
 		this.lastClick = undefined;
 	}
@@ -396,6 +426,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override beforeTerminalStop(_options: TuiStopOptions): void {
+		if (this.selectionSubscription) this.selectionSubscription.pendingInput = undefined;
 		this.closeSearch();
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = false;
@@ -701,6 +732,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private handleViewportInput(data: string): { consume?: boolean } | undefined {
+		if (this.selectionSubscription?.pendingInput) {
+			this.selectionSubscription.pendingInput.push(data);
+			return { consume: true };
+		}
 		if (data === FOCUS_OUT) {
 			const hadActiveSelection = this.selectionPressActive;
 			const hadNonEmptyActiveSelection = hadActiveSelection && this.getSelectionBounds() !== undefined;
@@ -1344,6 +1379,52 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.selectionDragPointer = undefined;
 	}
 
+	private offerSelection(): boolean {
+		const subscription = this.selectionSubscription;
+		if (!subscription || !this.selectionAnchor || !this.selectionFocus || !this.getSelectionBounds()) return false;
+
+		let result: ReturnType<SelectionHandler["onSelect"]>;
+		try {
+			result = subscription.handler.onSelect(this.selectionAnchor, this.selectionFocus);
+		} catch (error) {
+			result = Promise.reject(error);
+		}
+		if (result === undefined) return false;
+		this.clearTextSelection();
+		this.requestRender();
+		if (typeof result === "string") {
+			if (this.selectionSubscription === subscription) this.copyHandledSelection(result);
+		} else {
+			void this.waitForSelection(subscription, result);
+		}
+		return true;
+	}
+
+	private copyHandledSelection(text: string): void {
+		if (text && this.copyOnSelect) void this.copyTextToClipboard(text);
+	}
+
+	private async waitForSelection(subscription: SelectionSubscription, result: Promise<string>): Promise<void> {
+		const input: string[] = [];
+		subscription.pendingInput = input;
+		const outcome = await result.then(
+			(text) => ({ text }),
+			(error: unknown) => ({ error }),
+		);
+		if (this.selectionSubscription?.pendingInput !== input) return;
+		subscription.pendingInput = undefined;
+		if ("error" in outcome) {
+			const reason = outcome.error instanceof Error ? outcome.error.message : String(outcome.error);
+			this.flash(`Selection failed: ${stripTerminalSequences(reason).replace(/\s+/g, " ")}`, 5000);
+		} else {
+			this.copyHandledSelection(outcome.text);
+		}
+		for (const data of input) {
+			if (this.stopped || this.selectionSubscription !== subscription) break;
+			this.handleTerminalInput(data);
+		}
+	}
+
 	private handleSelectionMouseEvent(event: SgrMouseEvent): void {
 		const button = event.button & 3;
 		if (button !== 0 && !(event.release && button === 3)) return;
@@ -1355,6 +1436,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.stopSelectionAutoScroll();
 			if (!this.selectionAnchor) return;
 			this.updateSelectionFocus(point);
+			if (this.offerSelection()) return;
 			const isClick =
 				!this.selectionDragged &&
 				this.selectionAnchor.scrollView === point.scrollView &&
@@ -1392,6 +1474,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		if ((event.button & 32) !== 0) {
 			if (!this.selectionPressActive || !this.selectionAnchor) return;
+			this.selectionSubscription?.handler.onDrag();
 			this.selectionDragged = true;
 			this.lastClick = undefined;
 			this.pressedUrl = undefined;
@@ -1595,7 +1678,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private applySelectionHighlight(text: string): string {
-		let result = "\x1b[7m";
+		const background = this.selectionSubscription?.handler.background();
+		const start = background ?? "\x1b[7m";
+		let result = start;
 		let index = 0;
 		while (index < text.length) {
 			const ansi = extractAnsiCode(text, index);
@@ -1605,10 +1690,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				continue;
 			}
 			result += ansi.code;
-			if (ansi.code.endsWith("m")) result += "\x1b[7m";
+			if (ansi.code.endsWith("m")) result += start;
 			index += ansi.length;
 		}
-		return `${result}\x1b[27m`;
+		return result + (background === undefined ? "\x1b[27m" : "\x1b[49m");
 	}
 
 	private applySelection(screen: string[], layout = this.currentLayout): string[] {

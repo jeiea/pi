@@ -1492,7 +1492,7 @@ export abstract class TuiBase extends Container implements TUI {
 		}, delay);
 	}
 
-	private handleTerminalInput(data: string): void {
+	protected handleTerminalInput(data: string): void {
 		if (this.consumeTerminalColorResponse(data)) {
 			return;
 		}
